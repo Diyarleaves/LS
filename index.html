@@ -806,6 +806,48 @@ async function decideSub(reqId, ok){
   render();
 }
 
+// ===== الموظفون المجازون حالياً (يظهرون خلال فترة الإجازة المعتمدة ويختفون تلقائياً بعد انتهائها) =====
+async function onLeaveNow(detailed){
+  const L = lang==='en';
+  const n = new Date(), pad = x=>String(x).padStart(2,'0');
+  const today = `${n.getFullYear()}-${pad(n.getMonth()+1)}-${pad(n.getDate())}`;
+  let rows = [];
+  try{
+    const {data} = await sb.from('leave_requests')
+      .select('employee_id, leave_type_id, start_date, end_date, leave_types(name_ar,name_en,unlimited), employees!leave_requests_employee_id_fkey(full_name, status, manager_id, manager_name)')
+      .eq('status','approved').gte('end_date', today);
+    rows = (data||[]).filter(r => r.start_date <= today && r.employees && r.employees.status !== 'terminated');
+  }catch(e){ return ''; }
+  const seen = new Set(); rows = rows.filter(r=>{ if(seen.has(r.employee_id)) return false; seen.add(r.employee_id); return true; });
+  if(!rows.length) return '';
+  const pl = await photoLookup(rows);
+  const photoOf = r => (pl.byId[r.employee_id]||{}).photo_data || '';
+  const title = L ? 'Currently on leave' : 'المجازون حالياً';
+  if(!detailed){
+    const chips = rows.map(r=>`<span style="display:inline-flex;align-items:center;gap:6px;background:var(--bg,#f3f6fa);border:1px solid var(--line);border-radius:20px;padding:4px 12px 4px 6px;margin:3px">${avatarMini(r.employees.full_name, photoOf(r), 26)}<b style="font-size:.85rem">${esc(r.employees.full_name)}</b></span>`).join('');
+    return `<div class="card"><h2 style="font-size:1rem">🌴 ${title}</h2><div>${chips}</div></div>`;
+  }
+  const bal = {};
+  const ids = [...new Set(rows.map(r=>r.employee_id))];
+  try{
+    const {data: bs} = await sb.from('leave_balances').select('employee_id,leave_type_id,balance').in('employee_id', ids);
+    (bs||[]).forEach(b=>{ bal[b.employee_id+'|'+b.leave_type_id] = Number(b.balance); });
+  }catch(e){}
+  const mgrOf = r => {
+    const e = r.employees;
+    if(e.manager_id && pl.byId[e.manager_id]) return pl.byId[e.manager_id].full_name;
+    return e.manager_name || '—';
+  };
+  const tr = rows.map(r=>{
+    const lt = r.leave_types||{};
+    const b = lt.unlimited ? '∞' : (bal[r.employee_id+'|'+r.leave_type_id]===undefined ? '—' : fmtBal(bal[r.employee_id+'|'+r.leave_type_id]));
+    return `<tr><td><div style="display:flex;align-items:center;gap:8px">${avatarMini(r.employees.full_name, photoOf(r), 30)}<b>${esc(r.employees.full_name)}</b></div></td>
+      <td>${esc(mgrOf(r))}</td><td>${esc(L?(lt.name_en||lt.name_ar||''):(lt.name_ar||''))}</td><td><b>${b}</b></td><td style="white-space:nowrap">${r.start_date} → ${r.end_date}</td></tr>`;
+  }).join('');
+  return `<div class="card"><h2 style="font-size:1rem">🌴 ${title} (${rows.length})</h2>
+    <table><tr><th>${L?'Employee':'الموظف'}</th><th>${L?'Manager':'المدير المباشر'}</th><th>${t('type_col')}</th><th>${L?'Remaining balance':'الرصيد المتبقي'}</th><th>${L?'Period':'الفترة'}</th></tr>${tr}</table></div>`;
+}
+
 async function renderEmployee(){
   app.innerHTML = topbar(t('emp_dash')) + `<div id="body">...</div>`;
   subscribeOwnRequestUpdates();
@@ -813,7 +855,8 @@ async function renderEmployee(){
   const pc = await profileCard();
   const panel = await leaveRequestPanel();
   const sp = await substitutePanel();
-  body.innerHTML = pc + sp + panel;
+  const onl = await onLeaveNow(false);
+  body.innerHTML = pc + onl + sp + panel;
 }
 
 async function submitRequest(){
@@ -1016,7 +1059,8 @@ async function renderManager(){
   const pc = await profileCard();
   const ownPanel = await leaveRequestPanel();
   const sp = await substitutePanel();
-  body.innerHTML = pc + sp + ownPanel + `<div class="card"><h2 style="font-size:1rem">${lang==='en'?'Requests awaiting your approval':'طلبات بانتظار موافقتك'}</h2>
+  const onl = await onLeaveNow(true);
+  body.innerHTML = pc + onl + sp + ownPanel + `<div class="card"><h2 style="font-size:1rem">${lang==='en'?'Requests awaiting your approval':'طلبات بانتظار موافقتك'}</h2>
     <table><tr><th>${lang==='en'?'Employee':'الموظف'}</th><th>${t('type_col')}</th><th>${lang==='en'?'Period':'الفترة'}</th><th>${t('days_col')}</th><th>${lang==='en'?'Current balance':'الرصيد الحالي'}</th><th>${lang==='en'?'After approval':'بعد الموافقة'}</th><th>${lang==='en'?'Attachment':'المرفق'}</th><th>${lang==='en'?'Comment':'تعليق'}</th><th></th></tr>${rows}</table></div>`;
 }
 
@@ -1067,7 +1111,7 @@ async function renderHR(){
   if(tab==='settings') return hrSettings();
   if(tab==='notices') return hrNotices();
 }
-async function hrMe(){ const pc = await profileCard(); const sp = await substitutePanel(); const panel = await leaveRequestPanel(); document.getElementById('body').innerHTML = pc + sp + panel; }
+async function hrMe(){ const pc = await profileCard(); const onl = await onLeaveNow(true); const sp = await substitutePanel(); const panel = await leaveRequestPanel(); document.getElementById('body').innerHTML = pc + onl + sp + panel; }
 function startEdit(id){ editingEmpId = id; tab='edit'; renderHR(); }
 function hrTab(tb){ tab=tb; renderHR(); }
 
