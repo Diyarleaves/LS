@@ -155,6 +155,16 @@ async function setSession(emp){
   subscribeOwnProfileUpdates();
   render();
 }
+// "حجز" الاستحقاق: نكتب تاريخ آخر استحقاق أولاً وبشرط أنه لم يتغيّر، ولا نضيف الرصيد إلا إن نجح الحجز.
+// هذا يمنع تكرار الإضافة عند فتح لوحة HR أكثر من مرة أو من أكثر من جهاز في الوقت نفسه.
+async function claimAccrual(empId, oldIso, newIso){
+  try{
+    let q = sb.from('employees').update({last_accrual:newIso}).eq('id', empId);
+    q = oldIso ? q.eq('last_accrual', oldIso) : q.is('last_accrual', null);
+    const {data, error} = await q.select('id');
+    return !error && Array.isArray(data) && data.length > 0;
+  }catch(e){ return false; }
+}
 async function accrueOne(empId, hireDate, lastAccrual, types){
   if(!types || !types.length) return;
   const now = new Date();
@@ -172,6 +182,9 @@ async function accrueOne(empId, hireDate, lastAccrual, types){
   if(now.getDate() < fd) months--;
   if(months < 0) months = 0;
   if(months <= 0 && !resetToZero) return;
+  const tot = (fm-1)+months, y2 = fy+Math.floor(tot/12), m2 = (tot%12)+1;
+  const iso = y2+'-'+String(m2).padStart(2,'0')+'-'+String(Math.min(fd,28)).padStart(2,'0');
+  if(!(await claimAccrual(empId, lastAccrual || null, iso))) return;
   for(const ty of types){
     // Sick leave is a manually controlled entitlement in this system; never let
     // the monthly accrual engine overwrite a balance set by HR/Admin.
@@ -183,9 +196,6 @@ async function accrueOne(empId, hireDate, lastAccrual, types){
     if(bal) await sb.from('leave_balances').update({balance:newBal, updated_at:new Date().toISOString()}).eq('id',bal.id);
     else await sb.from('leave_balances').insert({employee_id:empId, leave_type_id:ty.id, balance:newBal});
   }
-  const tot = (fm-1)+months, y2 = fy+Math.floor(tot/12), m2 = (tot%12)+1;
-  const iso = y2+'-'+String(m2).padStart(2,'0')+'-'+String(Math.min(fd,28)).padStart(2,'0');
-  await sb.from('employees').update({last_accrual: iso}).eq('id', empId);
 }
 async function accrueSelf(){
   try{
@@ -226,6 +236,7 @@ async function accrueAllActive(){
       if(now.getDate() < fd) months--;
       if(months < 0) months = 0;
       if(months <= 0 && !resetToZero) continue;
+      const startIdx = balanceUpserts.length;
       for(const ty of activeTypes){
         const add = months * Number(ty.accrual_per_month);
         const existing = bmap[e.id+'_'+ty.id];
@@ -234,10 +245,17 @@ async function accrueAllActive(){
       }
       const tot = (fm-1)+months, y2 = fy+Math.floor(tot/12), m2 = (tot%12)+1;
       const iso = y2+'-'+String(m2).padStart(2,'0')+'-'+String(Math.min(fd,28)).padStart(2,'0');
-      employeeUpserts.push({id:e.id, last_accrual:iso});
+      employeeUpserts.push({id:e.id, old:e.last_accrual||null, iso, from:startIdx, to:balanceUpserts.length});
     }
-    if(balanceUpserts.length) await sb.from('leave_balances').upsert(balanceUpserts, {onConflict:'employee_id,leave_type_id'});
-    if(employeeUpserts.length) await sb.from('employees').upsert(employeeUpserts, {onConflict:'id'});
+    // (تصحيح) لا نستخدم upsert على جدول الموظفين: يفشل بصمت لأن أعمدة مثل emp_code وpin إلزامية.
+    // نحجز الاستحقاق لكل موظف بتحديث مشروط، ونضيف الرصيد لمن نجح حجزه فقط.
+    const finalBal = [];
+    for(let i=0;i<employeeUpserts.length;i+=20){
+      const chunk = employeeUpserts.slice(i,i+20);
+      const res = await Promise.all(chunk.map(c=>claimAccrual(c.id, c.old, c.iso)));
+      chunk.forEach((c,k)=>{ if(res[k]) finalBal.push(...balanceUpserts.slice(c.from,c.to)); });
+    }
+    if(finalBal.length) await sb.from('leave_balances').upsert(finalBal, {onConflict:'employee_id,leave_type_id'});
   }catch(e){}
 }
 const esc = s => String(s==null?'':s).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');
