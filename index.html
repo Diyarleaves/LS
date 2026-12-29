@@ -165,90 +165,111 @@ async function claimAccrual(empId, oldIso, newIso){
     return !error && Array.isArray(data) && data.length > 0;
   }catch(e){ return false; }
 }
-async function accrueOne(empId, hireDate, lastAccrual, types){
-  if(!types || !types.length) return;
-  const now = new Date();
+// ===== الاستحقاق الشهري وترحيل نهاية السنة =====
+// - الاعتيادية (النوع الذي له استحقاق شهري): لا تُصفَّر في بداية السنة الجديدة، بل يُرحَّل رصيدها المتبقي،
+//   ويُضاف يومان عن شهر يناير (وفي كل شهر بعده، في أول الشهر).
+// - بقية الأنواع المحدودة (مرضية، حج...): تُعاد في بداية السنة إلى قيمتها الثابتة المضبوطة في الإعدادات
+//   (إلا النوع الذي عمود reset_yearly فيه false مثل "الرزق بمولود" فيبقى رصيده كما هو).
+// - يُنفَّذ مرة واحدة لكل موظف في السنة، لأن "حجز" تاريخ الاستحقاق (claimAccrual) لا ينجح إلا مرة.
+function splitLeaveTypes(all){
+  const accr = [], fixed = [];
+  (all||[]).forEach(ty=>{
+    if(Number(ty.accrual_per_month) > 0){ if(!isSickLeaveType(ty)) accr.push(ty); }
+    else if(!ty.unlimited && ty.reset_yearly !== false && ty.fixed_annual !== null && ty.fixed_annual !== undefined) fixed.push(ty);
+  });
+  return {accr, fixed};
+}
+// يحسب ما يلزم لموظف واحد، أو null إن لم يكن هناك استحقاق الآن
+function planAccrual(hireDate, lastAccrual, now){
   let [fy,fm,fd] = (lastAccrual || hireDate).split('-').map(Number);
-  let resetToZero = false;
-  // الرصيد الاعتيادي يُصفَّر كل بداية سنة ولا يتراكم عبر السنوات — إن كان آخر تحديث من سنة سابقة،
-  // نبدأ الحساب من أول هذه السنة (أو من تاريخ التعيين إن كان التعيين خلال هذه السنة)
+  let rollover = false, resetAccrual = false, catchup = 0;
   if(fy < now.getFullYear()){
-    resetToZero = true;
     const [hy,hm,hd] = hireDate.split('-').map(Number);
-    if(hy === now.getFullYear()){ fy=hy; fm=hm; fd=hd; }
-    else { fy = now.getFullYear(); fm = 1; fd = 1; }
+    if(hy === now.getFullYear()){ resetAccrual = true; fy=hy; fm=hm; fd=hd; }   // موظف عُيّن هذه السنة: يبدأ من الصفر كما كان
+    else {
+      rollover = true;
+      // أشهر السنة السابقة التي لم تُحتسب بعد (لو لم يُفتح النظام في آخرها) تُستكمل حتى ديسمبر
+      if(fy === now.getFullYear()-1) catchup = 12 - fm;
+      fy = now.getFullYear(); fm = 1; fd = 1;
+    }
   }
   let months = (now.getFullYear()-fy)*12 + (now.getMonth()-(fm-1));
   if(now.getDate() < fd) months--;
   if(months < 0) months = 0;
-  if(months <= 0 && !resetToZero) return;
+  if(months <= 0 && !rollover && !resetAccrual) return null;
   const tot = (fm-1)+months, y2 = fy+Math.floor(tot/12), m2 = (tot%12)+1;
   const iso = y2+'-'+String(m2).padStart(2,'0')+'-'+String(Math.min(fd,28)).padStart(2,'0');
-  if(!(await claimAccrual(empId, lastAccrual || null, iso))) return;
-  for(const ty of types){
-    // Sick leave is a manually controlled entitlement in this system; never let
-    // the monthly accrual engine overwrite a balance set by HR/Admin.
-    if(isSickLeaveType(ty)) continue;
-    const add = months * Number(ty.accrual_per_month);
-    const {data: bal} = await sb.from('leave_balances').select('*').eq('employee_id',empId).eq('leave_type_id',ty.id).maybeSingle();
-    const base = resetToZero ? 0 : Number(bal ? bal.balance : 0);
+  // عند الترحيل يُحتسب شهر يناير أيضاً (استحقاق أول الشهر)
+  const credited = rollover ? catchup + months + 1 : months;
+  return {iso, credited, rollover, resetAccrual};
+}
+async function accrueOne(empId, hireDate, lastAccrual, types){
+  if(!types || !types.length) return;
+  const {accr, fixed} = splitLeaveTypes(types);
+  const plan = planAccrual(hireDate, lastAccrual, new Date());
+  if(!plan) return;
+  if(!(await claimAccrual(empId, lastAccrual || null, plan.iso))) return;
+  const {data: bals} = await sb.from('leave_balances').select('*').eq('employee_id', empId);
+  const byType = {}; (bals||[]).forEach(b=>{ byType[b.leave_type_id] = b; });
+  const nowIso = new Date().toISOString();
+  for(const ty of accr){
+    const add = plan.credited * Number(ty.accrual_per_month);
+    const bal = byType[ty.id];
+    const base = plan.resetAccrual ? 0 : Number(bal ? bal.balance : 0);
     const newBal = base + add;
-    if(bal) await sb.from('leave_balances').update({balance:newBal, updated_at:new Date().toISOString()}).eq('id',bal.id);
+    if(bal) await sb.from('leave_balances').update({balance:newBal, updated_at:nowIso}).eq('id',bal.id);
     else await sb.from('leave_balances').insert({employee_id:empId, leave_type_id:ty.id, balance:newBal});
+  }
+  if(plan.rollover || plan.resetAccrual){
+    for(const ty of fixed){
+      const bal = byType[ty.id];
+      if(bal) await sb.from('leave_balances').update({balance:Number(ty.fixed_annual)||0, updated_at:nowIso}).eq('id',bal.id);
+    }
   }
 }
 async function accrueSelf(){
   try{
     const {data: emp} = await sb.from('employees').select('id,hire_date,last_accrual').eq('id', session.id).single();
-    const {data: types} = await sb.from('leave_types').select('id,accrual_per_month').gt('accrual_per_month',0);
+    const {data: types} = await sb.from('leave_types').select('*');
     if(!emp) return;
     await accrueOne(emp.id, emp.hire_date, emp.last_accrual, types);
   }catch(e){}
 }
 let accrueAllRanThisSession = false;
 async function accrueAllActive(){
-  // نسخة مُحسَّنة: بدل استعلام منفصل لكل موظف (مئات الاستعلامات لعشرات الموظفين، وهو
-  // السبب الرئيسي لبطء فتح لوحة HR/admin)، نجلب كل شيء بثلاث استعلامات فقط ثم نرسل
-  // كل التحديثات دفعة واحدة (upsert) بدل استعلام منفصل لكل موظف/نوع إجازة.
+  // نجلب كل شيء بثلاث استعلامات ثم نرسل التحديثات دفعة واحدة (أسرع من استعلام لكل موظف)
   if(accrueAllRanThisSession) return;
   accrueAllRanThisSession = true;
   try{
     const {data: emps} = await sb.from('employees').select('id,hire_date,last_accrual').eq('status','active');
-    const {data: types} = await sb.from('leave_types').select('id,accrual_per_month').gt('accrual_per_month',0);
-    if(!emps || !emps.length || !types || !types.length) return;
+    const {data: allTypes} = await sb.from('leave_types').select('*');
+    const {accr, fixed} = splitLeaveTypes(allTypes);
+    if(!emps || !emps.length || !accr.length) return;
     const empIds = emps.map(e=>e.id);
     const {data: bals} = await sb.from('leave_balances').select('employee_id,leave_type_id,balance').in('employee_id', empIds);
     const bmap = {}; (bals||[]).forEach(b=>bmap[b.employee_id+'_'+b.leave_type_id]=b);
     const now = new Date();
     const balanceUpserts = [];
     const employeeUpserts = [];
-    const activeTypes = types.filter(ty=>!isSickLeaveType(ty));
+    const nowIso = new Date().toISOString();
     for(const e of emps){
-      let [fy,fm,fd] = (e.last_accrual || e.hire_date).split('-').map(Number);
-      let resetToZero = false;
-      if(fy < now.getFullYear()){
-        resetToZero = true;
-        const [hy,hm,hd] = e.hire_date.split('-').map(Number);
-        if(hy === now.getFullYear()){ fy=hy; fm=hm; fd=hd; }
-        else { fy = now.getFullYear(); fm = 1; fd = 1; }
-      }
-      let months = (now.getFullYear()-fy)*12 + (now.getMonth()-(fm-1));
-      if(now.getDate() < fd) months--;
-      if(months < 0) months = 0;
-      if(months <= 0 && !resetToZero) continue;
+      const plan = planAccrual(e.hire_date, e.last_accrual, now);
+      if(!plan) continue;
       const startIdx = balanceUpserts.length;
-      for(const ty of activeTypes){
-        const add = months * Number(ty.accrual_per_month);
+      for(const ty of accr){
+        const add = plan.credited * Number(ty.accrual_per_month);
         const existing = bmap[e.id+'_'+ty.id];
-        const base = resetToZero ? 0 : Number(existing ? existing.balance : 0);
-        balanceUpserts.push({employee_id:e.id, leave_type_id:ty.id, balance: base+add, updated_at:new Date().toISOString()});
+        const base = plan.resetAccrual ? 0 : Number(existing ? existing.balance : 0);
+        balanceUpserts.push({employee_id:e.id, leave_type_id:ty.id, balance: base+add, updated_at:nowIso});
       }
-      const tot = (fm-1)+months, y2 = fy+Math.floor(tot/12), m2 = (tot%12)+1;
-      const iso = y2+'-'+String(m2).padStart(2,'0')+'-'+String(Math.min(fd,28)).padStart(2,'0');
-      employeeUpserts.push({id:e.id, old:e.last_accrual||null, iso, from:startIdx, to:balanceUpserts.length});
+      if(plan.rollover || plan.resetAccrual){
+        for(const ty of fixed){
+          if(bmap[e.id+'_'+ty.id]) balanceUpserts.push({employee_id:e.id, leave_type_id:ty.id, balance: Number(ty.fixed_annual)||0, updated_at:nowIso});
+        }
+      }
+      employeeUpserts.push({id:e.id, old:e.last_accrual||null, iso:plan.iso, from:startIdx, to:balanceUpserts.length});
     }
-    // (تصحيح) لا نستخدم upsert على جدول الموظفين: يفشل بصمت لأن أعمدة مثل emp_code وpin إلزامية.
-    // نحجز الاستحقاق لكل موظف بتحديث مشروط، ونضيف الرصيد لمن نجح حجزه فقط.
+    // نحجز الاستحقاق لكل موظف بتحديث مشروط، ونضيف الرصيد لمن نجح حجزه فقط (فلا يتكرر الاستحقاق أبداً)
     const finalBal = [];
     for(let i=0;i<employeeUpserts.length;i+=20){
       const chunk = employeeUpserts.slice(i,i+20);
@@ -767,7 +788,7 @@ async function leaveRequestPanel(){
   // قائمة أنواع الإجازة المتاحة للطلب مبنية فقط على ما لدى الموظف فعلياً رصيد له
   // (يضمن تلقائياً استبعاد الأنواع الخاصة بجنس آخر أو الأنواع المُلغاة)
   let typeOptions = (bals||[]).map(b=>`<option value="${b.leave_type_id}">${tn(b.leave_types)}</option>`).join('');
-  let reqRows = (reqs||[]).map(r=>`<tr><td>${tn(r.leave_types)}${subLine(r)}</td><td>${r.start_date}</td><td>${r.end_date}</td><td>${r.days_count}</td><td>${badge(r.status)}${r.substitute_note?`<div style="font-size:.72rem;opacity:.65;margin-top:2px">↪💬 ${esc(r.substitute_note)}</div>`:''}${r.manager_note?`<div style="font-size:.72rem;opacity:.65;margin-top:2px">💬 ${esc(r.manager_note)}</div>`:''}</td><td>${r.attachment_data ? `<a class="link-btn" href="${r.attachment_data}" download="${esc(r.attachment_name||'attachment')}" target="_blank">📎</a>` : '-'}</td></tr>`).join('') || `<tr><td colspan="6">${t('no_requests')}</td></tr>`;
+  let reqRows = (reqs||[]).map(r=>`<tr><td>${tn(r.leave_types)}${subLine(r)}</td><td>${r.start_date}</td><td>${r.end_date}</td><td>${r.days_count}</td><td>${badge(r.status)}${r.substitute_note?`<div style="font-size:.72rem;opacity:.65;margin-top:2px">↪💬 ${esc(r.substitute_note)}</div>`:''}${r.manager_note?`<div style="font-size:.72rem;opacity:.65;margin-top:2px">💬 ${esc(r.manager_note)}</div>`:''}</td><td>${r.attachment_data ? `<a class="link-btn" href="${r.attachment_data}" download="${esc(r.attachment_name||'attachment')}" target="_blank">📎</a>` : '-'}</td><td>${['pending_substitute','pending_manager','pending_hr'].includes(r.status) ? `<button class="reject" style="padding:4px 10px;font-size:.78rem" onclick="cancelRequest('${r.id}')">${lang==='en'?'Withdraw':'تراجع'}</button>` : ''}</td></tr>`).join('') || `<tr><td colspan="7">${t('no_requests')}</td></tr>`;
 
   return `
     <div class="card"><h2 style="font-size:1rem">${t('leave_balance')}</h2><div class="balgrid">${balHtml}</div></div>
@@ -785,8 +806,20 @@ async function leaveRequestPanel(){
       <div id="rq_msg" class="msg"></div>
     </div>
     <div class="card"><h2 style="font-size:1rem">${t('my_requests')}</h2>
-      <table><tr><th>${t('type_col')}</th><th>${t('from_col')}</th><th>${t('to_col')}</th><th>${t('days_col')}</th><th>${t('status_col')}</th><th>${lang==='en'?'File':'المرفق'}</th></tr>${reqRows}</table>
+      <table><tr><th>${t('type_col')}</th><th>${t('from_col')}</th><th>${t('to_col')}</th><th>${t('days_col')}</th><th>${t('status_col')}</th><th>${lang==='en'?'File':'المرفق'}</th><th></th></tr>${reqRows}</table>
     </div>`;
+}
+
+// تراجع الموظف عن طلبه ما دام لم يُتَّخذ فيه قرار (بانتظار البديل/المدير/HR). بعد الموافقة أو الرفض لا يمكن التراجع.
+async function cancelRequest(id){
+  const L = lang==='en';
+  if(!confirm(L ? 'Withdraw this request? It will be deleted and cannot be restored.' : 'هل تريد التراجع عن هذا الطلب؟ سيُحذف ولا يمكن استرجاعه.')) return;
+  const {data, error} = await sb.from('leave_requests').delete()
+    .eq('id', id).eq('employee_id', session.id)
+    .in('status', ['pending_substitute','pending_manager','pending_hr']).select('id');
+  if(error) alert((L?'Error: ':'خطأ: ')+(error.message||error));
+  else if(!data || !data.length) alert(L ? 'This request can no longer be withdrawn because a decision has already been made.' : 'لا يمكن التراجع عن هذا الطلب، فقد اتُّخذ قرار بشأنه.');
+  render();
 }
 
 async function substitutePanel(){
@@ -831,11 +864,25 @@ async function onLeaveNow(detailed){
   const today = `${n.getFullYear()}-${pad(n.getMonth()+1)}-${pad(n.getDate())}`;
   let rows = [];
   try{
-    const {data} = await sb.from('leave_requests')
-      .select('employee_id, leave_type_id, start_date, end_date, leave_types(name_ar,name_en,unlimited), employees!leave_requests_employee_id_fkey(full_name, status, manager_id, manager_name)')
+    // استعلامات بسيطة منفصلة (بدل الدمج بين الجداول) لضمان ظهور كل من لديه إجازة معتمدة سارية اليوم
+    const {data, error} = await sb.from('leave_requests')
+      .select('employee_id, leave_type_id, start_date, end_date, status')
       .eq('status','approved').gte('end_date', today);
-    rows = (data||[]).filter(r => r.start_date <= today && r.employees && r.employees.status !== 'terminated');
-  }catch(e){ return ''; }
+    if(error) throw error;
+    const base = (data||[]).filter(r => String(r.start_date).slice(0,10) <= today);
+    if(base.length){
+      const ids0 = [...new Set(base.map(r=>r.employee_id))];
+      const empMap = {}, typeMap = {};
+      const [er, tr0] = await Promise.all([
+        sb.from('employees').select('id, full_name, status, manager_id, manager_name').in('id', ids0),
+        sb.from('leave_types').select('id, name_ar, name_en, unlimited')
+      ]);
+      (er.data||[]).forEach(x=>{ empMap[x.id]=x; });
+      (tr0.data||[]).forEach(x=>{ typeMap[x.id]=x; });
+      rows = base.map(r=>({...r, employees: empMap[r.employee_id], leave_types: typeMap[r.leave_type_id]}))
+                 .filter(r => r.employees && r.employees.status !== 'terminated');
+    }
+  }catch(e){ console.warn('onLeaveNow', e); return ''; }
   const seen = new Set(); rows = rows.filter(r=>{ if(seen.has(r.employee_id)) return false; seen.add(r.employee_id); return true; });
   if(!rows.length) return '';
   const pl = await photoLookup(rows);
@@ -866,6 +913,21 @@ async function onLeaveNow(detailed){
     <table><tr><th>${L?'Employee':'الموظف'}</th><th>${L?'Manager':'المدير المباشر'}</th><th>${t('type_col')}</th><th>${L?'Remaining balance':'الرصيد المتبقي'}</th><th>${L?'Period':'الفترة'}</th></tr>${tr}</table></div>`;
 }
 
+// حاوية البطاقة: تُحدَّث تلقائياً دون إعادة رسم الصفحة (فلا تضيع بيانات نموذج الإجازة المكتوب)
+async function onLeaveBox(detailed){
+  return `<div id="onleave_box" data-detailed="${detailed?1:0}">${await onLeaveNow(detailed)}</div>`;
+}
+async function refreshOnLeave(){
+  const box = document.getElementById('onleave_box');
+  if(!box || !session) return;
+  try{ box.innerHTML = await onLeaveNow(box.dataset.detailed==='1'); }catch(e){}
+}
+if(!window._onLeaveTimer){
+  window._onLeaveTimer = setInterval(refreshOnLeave, 60000);
+  document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) refreshOnLeave(); });
+  window.addEventListener('focus', refreshOnLeave);
+}
+
 async function renderEmployee(){
   app.innerHTML = topbar(t('emp_dash')) + `<div id="body">...</div>`;
   subscribeOwnRequestUpdates();
@@ -873,7 +935,7 @@ async function renderEmployee(){
   const pc = await profileCard();
   const panel = await leaveRequestPanel();
   const sp = await substitutePanel();
-  const onl = await onLeaveNow(false);
+  const onl = await onLeaveBox(false);
   body.innerHTML = pc + onl + sp + panel;
 }
 
@@ -1077,7 +1139,7 @@ async function renderManager(){
   const pc = await profileCard();
   const ownPanel = await leaveRequestPanel();
   const sp = await substitutePanel();
-  const onl = await onLeaveNow(true);
+  const onl = await onLeaveBox(true);
   body.innerHTML = pc + onl + sp + ownPanel + `<div class="card"><h2 style="font-size:1rem">${lang==='en'?'Requests awaiting your approval':'طلبات بانتظار موافقتك'}</h2>
     <table><tr><th>${lang==='en'?'Employee':'الموظف'}</th><th>${t('type_col')}</th><th>${lang==='en'?'Period':'الفترة'}</th><th>${t('days_col')}</th><th>${lang==='en'?'Current balance':'الرصيد الحالي'}</th><th>${lang==='en'?'After approval':'بعد الموافقة'}</th><th>${lang==='en'?'Attachment':'المرفق'}</th><th>${lang==='en'?'Comment':'تعليق'}</th><th></th></tr>${rows}</table></div>`;
 }
@@ -1086,8 +1148,10 @@ async function decide(reqId, decision){
   const noteEl = document.getElementById('note_'+reqId);
   const note = noteEl ? noteEl.value.trim() : '';
   const {data: req} = await sb.from('leave_requests').select('*').eq('id',reqId).single();
-  if(!req) return;
-  await sb.from('leave_requests').update({status:decision, decided_at:new Date().toISOString(), hr_notified: decision==='approved', manager_note: note || null}).eq('id',reqId);
+  if(!req){ alert(lang==='en' ? 'This request is no longer available (the employee may have withdrawn it).' : 'هذا الطلب لم يعد موجوداً (ربما تراجع عنه الموظف).'); return (session.role==='manager'?renderManager():renderHR()); }
+  // قرار واحد فقط: لا يُنفَّذ إلا إن كان الطلب ما زال بانتظار القرار (يمنع الخصم المضاعف عند الضغط مرتين أو من شخصين)
+  const {data: upd} = await sb.from('leave_requests').update({status:decision, decided_at:new Date().toISOString(), hr_notified: decision==='approved', manager_note: note || null}).eq('id',reqId).in('status',['pending_manager','pending_hr']).select('id');
+  if(!upd || !upd.length){ return (session.role==='manager'?renderManager():renderHR()); }
   if(decision === 'approved'){
     const {data: lt} = await sb.from('leave_types').select('unlimited').eq('id', req.leave_type_id).maybeSingle();
     if(!lt || !lt.unlimited){
@@ -1129,7 +1193,7 @@ async function renderHR(){
   if(tab==='settings') return hrSettings();
   if(tab==='notices') return hrNotices();
 }
-async function hrMe(){ const pc = await profileCard(); const onl = await onLeaveNow(true); const sp = await substitutePanel(); const panel = await leaveRequestPanel(); document.getElementById('body').innerHTML = pc + onl + sp + panel; }
+async function hrMe(){ const pc = await profileCard(); const onl = await onLeaveBox(true); const sp = await substitutePanel(); const panel = await leaveRequestPanel(); document.getElementById('body').innerHTML = pc + onl + sp + panel; }
 function startEdit(id){ editingEmpId = id; tab='edit'; renderHR(); }
 function hrTab(tb){ tab=tb; renderHR(); }
 
@@ -1318,6 +1382,13 @@ async function runArchive(){
 }
 async function recalcAnnualBalances(){
   const msg = document.getElementById('rc_msg'); msg.className='msg';
+  if(new Date().getFullYear() >= 2027){
+    msg.className='msg err';
+    msg.textContent = lang==='en'
+      ? 'Disabled from 2027: it would erase the balance carried over from 2026. Edit balances from the employee page instead.'
+      : 'هذه الأداة معطّلة ابتداءً من 2027 لأنها ستمسح الرصيد المرحّل من 2026. عدّل الرصيد من صفحة الموظف.';
+    return;
+  }
   const confirmText = lang==='en'
     ? 'This will overwrite the balance of every active employee for monthly-accruing leave types (like annual) with the correct year-to-date value. Continue?'
     : 'سيُستبدل رصيد كل موظف نشط لأنواع الإجازة المتراكمة شهرياً (كالاعتيادية) بالقيمة الصحيحة للسنة الحالية فقط. متابعة؟';
