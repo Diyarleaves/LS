@@ -150,10 +150,11 @@ let editingEmpId = null;
 
 async function setSession(emp){
   session = emp; sessionStorage.setItem('leave_session', JSON.stringify(emp));
-  await accrueSelf();
   subscribeAnnouncements();
   subscribeOwnProfileUpdates();
   render();
+  // الاستحقاق الشهري في الخلفية (نادر الحدوث)، ونعيد الرسم فقط إن تغيّر شيء
+  accrueSelf().then(changed=>{ if(changed && session && session.id===emp.id) render(); });
 }
 // "حجز" الاستحقاق: نكتب تاريخ آخر استحقاق أولاً وبشرط أنه لم يتغيّر، ولا نضيف الرصيد إلا إن نجح الحجز.
 // هذا يمنع تكرار الإضافة عند فتح لوحة HR أكثر من مرة أو من أكثر من جهاز في الوقت نفسه.
@@ -204,11 +205,11 @@ function planAccrual(hireDate, lastAccrual, now){
   return {iso, credited, rollover, resetAccrual};
 }
 async function accrueOne(empId, hireDate, lastAccrual, types){
-  if(!types || !types.length) return;
+  if(!types || !types.length) return false;
   const {accr, fixed} = splitLeaveTypes(types);
   const plan = planAccrual(hireDate, lastAccrual, new Date());
-  if(!plan) return;
-  if(!(await claimAccrual(empId, lastAccrual || null, plan.iso))) return;
+  if(!plan) return false;
+  if(!(await claimAccrual(empId, lastAccrual || null, plan.iso))) return false;
   const {data: bals} = await sb.from('leave_balances').select('*').eq('employee_id', empId);
   const byType = {}; (bals||[]).forEach(b=>{ byType[b.leave_type_id] = b; });
   const nowIso = new Date().toISOString();
@@ -226,14 +227,18 @@ async function accrueOne(empId, hireDate, lastAccrual, types){
       if(bal) await sb.from('leave_balances').update({balance:Number(ty.fixed_annual)||0, updated_at:nowIso}).eq('id',bal.id);
     }
   }
+  return true;
 }
 async function accrueSelf(){
   try{
-    const {data: emp} = await sb.from('employees').select('id,hire_date,last_accrual').eq('id', session.id).single();
-    const {data: types} = await sb.from('leave_types').select('*');
-    if(!emp) return;
-    await accrueOne(emp.id, emp.hire_date, emp.last_accrual, types);
-  }catch(e){}
+    const [er, tr] = await Promise.all([
+      sb.from('employees').select('id,hire_date,last_accrual').eq('id', session.id).single(),
+      sb.from('leave_types').select('*')
+    ]);
+    const emp = er.data, types = tr.data;
+    if(!emp) return false;
+    return await accrueOne(emp.id, emp.hire_date, emp.last_accrual, types);
+  }catch(e){ return false; }
 }
 let accrueAllRanThisSession = false;
 async function accrueAllActive(){
@@ -322,10 +327,24 @@ function requestPeople(r, pl, opts){
     + (r.substitute_name ? personChip(L?'Substitute':'البديل', (sub&&sub.full_name)||r.substitute_name, sub&&sub.photo_data) : '')
     + (opts.noManager ? '' : personChip(L?'Manager':'المدير', mgrName, mgr&&mgr.photo_data));
 }
+// أعمدة جدول الطلبات بدون المرفق (attachment_data): المرفقات صور/ملفات بحجم ميغابايتات، وجلبها مع كل قائمة كان سبب البطء.
+const REQ_COLS = 'id, employee_id, leave_type_id, start_date, end_date, days_count, reason, status, manager_note, requested_at, decided_at, hr_notified, attachment_name, substitute_id, substitute_name, substitute_note, substitute_decided_at';
 function attLink(r, full){
-  return r.attachment_data
-    ? `<a class="link-btn" href="${r.attachment_data}" download="${esc(r.attachment_name||'attachment')}" target="_blank">📎 ${full?(esc(r.attachment_name||'')||(lang==='en'?'Download':'تنزيل')):(lang==='en'?'View / Download':'عرض / تنزيل')}</a>`
+  return (r.attachment_name || r.attachment_data)
+    ? `<a class="link-btn" href="#" onclick="openAttachment('${r.id}');return false;">📎 ${full?(esc(r.attachment_name||'')||(lang==='en'?'Download':'تنزيل')):(lang==='en'?'View / Download':'عرض / تنزيل')}</a>`
     : '-';
+}
+async function openAttachment(id){
+  try{
+    const {data, error} = await sb.from('leave_requests').select('attachment_data, attachment_name').eq('id', id).single();
+    if(error || !data || !data.attachment_data){ alert(lang==='en' ? 'Attachment not found' : 'تعذّر العثور على المرفق'); return; }
+    const blob = await (await fetch(data.attachment_data)).blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = data.attachment_name || 'attachment'; a.target = '_blank'; a.rel = 'noopener';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url), 60000);
+  }catch(e){ alert((lang==='en'?'Error: ':'خطأ: ') + (e.message||e)); }
 }
 function subLine(r){
   return r && r.substitute_name
@@ -721,21 +740,26 @@ async function changeOwnPin(){
   ['pn_cur','pn_new','pn_cf'].forEach(i=>document.getElementById(i).value='');
 }
 async function profileCard(){
-  const {data: emp} = await sb.from('employees').select('*').eq('id', session.id).single();
+  // الاستعلامات المستقلة تُرسل معاً (كل استعلام متتابع يضيف زمن ذهاب وإياب كاملاً إلى الخادم)
+  const [empR, countR, noticesR] = await Promise.all([
+    sb.from('employees').select('*').eq('id', session.id).single(),
+    sb.from('leave_requests').select('id',{count:'exact',head:true}).eq('employee_id', session.id),
+    sb.from('announcements').select('*').or('target_employee_id.is.null,target_employee_id.eq.'+session.id)
+      .order('created_at',{ascending:false}).limit(5)
+  ]);
+  const emp = empR.data;
   if(!emp) return '';
   let mgrName = emp.manager_name || '';
   if(!mgrName && emp.manager_id){
     const {data: mgr} = await sb.from('employees').select('full_name').eq('id', emp.manager_id).maybeSingle();
     if(mgr) mgrName = mgr.full_name;
   }
-  const {count} = await sb.from('leave_requests').select('id',{count:'exact',head:true}).eq('employee_id', session.id);
+  const count = countR.count;
   const avatarHtml = emp.photo_data
     ? `<img id="prof_photo" class="avatar-img" src="${emp.photo_data}">`
     : `<div class="avatar-fallback">${emp.full_name.charAt(0)}</div>`;
 
-  const {data: notices} = await sb.from('announcements')
-    .select('*').or('target_employee_id.is.null,target_employee_id.eq.'+session.id)
-    .order('created_at',{ascending:false}).limit(5);
+  const notices = noticesR.data;
   const noticeItems = (notices||[]).map(n=>{
     const d = new Date(n.created_at);
     const stamp = d.toLocaleDateString('ar-IQ') + ' — ' + d.toLocaleTimeString('ar-IQ',{hour:'2-digit',minute:'2-digit'});
@@ -777,9 +801,12 @@ async function profileCard(){
 
 // ---------- شاشة الموظف ----------
 async function leaveRequestPanel(){
-  const {data: bals} = await sb.from('leave_balances').select('leave_type_id, balance, leave_types(name_ar,name_en,code,unlimited)').eq('employee_id', session.id);
-  const {data: reqs} = await sb.from('leave_requests').select('*, leave_types(name_ar,name_en)').eq('employee_id', session.id).order('requested_at',{ascending:false});
-  const {data: subCandidates} = await sb.from('employees').select('id, full_name').eq('status','active').neq('id', session.id).order('full_name');
+  const [balsR, reqsR, candR] = await Promise.all([
+    sb.from('leave_balances').select('leave_type_id, balance, leave_types(name_ar,name_en,code,unlimited)').eq('employee_id', session.id),
+    sb.from('leave_requests').select(REQ_COLS + ', leave_types(name_ar,name_en)').eq('employee_id', session.id).order('requested_at',{ascending:false}),
+    sb.from('employees').select('id, full_name').eq('status','active').neq('id', session.id).order('full_name')
+  ]);
+  const bals = balsR.data, reqs = reqsR.data, subCandidates = candR.data;
   const subOptions = `<option value="">${lang==='en'?'— None —':'— بدون —'}</option>` +
     (subCandidates||[]).map(e=>`<option value="${e.id}">${esc(e.full_name)}</option>`).join('');
 
@@ -788,7 +815,7 @@ async function leaveRequestPanel(){
   // قائمة أنواع الإجازة المتاحة للطلب مبنية فقط على ما لدى الموظف فعلياً رصيد له
   // (يضمن تلقائياً استبعاد الأنواع الخاصة بجنس آخر أو الأنواع المُلغاة)
   let typeOptions = (bals||[]).map(b=>`<option value="${b.leave_type_id}">${tn(b.leave_types)}</option>`).join('');
-  let reqRows = (reqs||[]).map(r=>`<tr><td>${tn(r.leave_types)}${subLine(r)}</td><td>${r.start_date}</td><td>${r.end_date}</td><td>${r.days_count}</td><td>${badge(r.status)}${r.substitute_note?`<div style="font-size:.72rem;opacity:.65;margin-top:2px">↪💬 ${esc(r.substitute_note)}</div>`:''}${r.manager_note?`<div style="font-size:.72rem;opacity:.65;margin-top:2px">💬 ${esc(r.manager_note)}</div>`:''}</td><td>${r.attachment_data ? `<a class="link-btn" href="${r.attachment_data}" download="${esc(r.attachment_name||'attachment')}" target="_blank">📎</a>` : '-'}</td><td>${['pending_substitute','pending_manager','pending_hr'].includes(r.status) ? `<button class="reject" style="padding:4px 10px;font-size:.78rem" onclick="cancelRequest('${r.id}')">${lang==='en'?'Withdraw':'تراجع'}</button>` : ''}</td></tr>`).join('') || `<tr><td colspan="7">${t('no_requests')}</td></tr>`;
+  let reqRows = (reqs||[]).map(r=>`<tr><td>${tn(r.leave_types)}${subLine(r)}</td><td>${r.start_date}</td><td>${r.end_date}</td><td>${r.days_count}</td><td>${badge(r.status)}${r.substitute_note?`<div style="font-size:.72rem;opacity:.65;margin-top:2px">↪💬 ${esc(r.substitute_note)}</div>`:''}${r.manager_note?`<div style="font-size:.72rem;opacity:.65;margin-top:2px">💬 ${esc(r.manager_note)}</div>`:''}</td><td>${attLink(r)}</td><td>${['pending_substitute','pending_manager','pending_hr'].includes(r.status) ? `<button class="reject" style="padding:4px 10px;font-size:.78rem" onclick="cancelRequest('${r.id}')">${lang==='en'?'Withdraw':'تراجع'}</button>` : ''}</td></tr>`).join('') || `<tr><td colspan="7">${t('no_requests')}</td></tr>`;
 
   return `
     <div class="card"><h2 style="font-size:1rem">${t('leave_balance')}</h2><div class="balgrid">${balHtml}</div></div>
@@ -825,7 +852,7 @@ async function cancelRequest(id){
 async function substitutePanel(){
   if(!session) return '';
   const {data: reqs, error} = await sb.from('leave_requests')
-    .select('*, employees!leave_requests_employee_id_fkey(full_name, manager_id, manager_name), leave_types(name_ar,name_en)')
+    .select(REQ_COLS + ', employees!leave_requests_employee_id_fkey(full_name, manager_id, manager_name), leave_types(name_ar,name_en)')
     .eq('status','pending_substitute').eq('substitute_id', session.id).order('requested_at',{ascending:true});
   if(error || !reqs || !reqs.length) return '';
   const pl = await photoLookup(reqs);
@@ -844,7 +871,7 @@ async function decideSub(reqId, ok){
   const noteEl = document.getElementById('snote_'+reqId);
   const note = noteEl ? noteEl.value.trim() : '';
   const {data: req} = await sb.from('leave_requests')
-    .select('*, employees!leave_requests_employee_id_fkey(role, manager_id, manager_name)').eq('id',reqId).single();
+    .select(REQ_COLS + ', employees!leave_requests_employee_id_fkey(role, manager_id, manager_name)').eq('id',reqId).single();
   if(!req || req.status !== 'pending_substitute' || req.substitute_id !== session.id) return render();
   const e = req.employees || {};
   const hasHigher = !!(e.manager_id || (e.manager_name && e.manager_name.trim()));
@@ -874,7 +901,7 @@ async function onLeaveNow(detailed){
       const ids0 = [...new Set(base.map(r=>r.employee_id))];
       const empMap = {}, typeMap = {};
       const [er, tr0] = await Promise.all([
-        sb.from('employees').select('id, full_name, status, manager_id, manager_name').in('id', ids0),
+        sb.from('employees').select('id, full_name, status, manager_id, manager_name, photo_data').in('id', ids0),
         sb.from('leave_types').select('id, name_ar, name_en, unlimited')
       ]);
       (er.data||[]).forEach(x=>{ empMap[x.id]=x; });
@@ -885,8 +912,7 @@ async function onLeaveNow(detailed){
   }catch(e){ console.warn('onLeaveNow', e); return ''; }
   const seen = new Set(); rows = rows.filter(r=>{ if(seen.has(r.employee_id)) return false; seen.add(r.employee_id); return true; });
   if(!rows.length) return '';
-  const pl = await photoLookup(rows);
-  const photoOf = r => (pl.byId[r.employee_id]||{}).photo_data || '';
+  const photoOf = r => (r.employees && r.employees.photo_data) || '';
   const title = L ? 'Currently on leave' : 'المجازون حالياً';
   if(!detailed){
     const chips = rows.map(r=>`<span style="display:inline-flex;align-items:center;gap:6px;background:var(--bg,#f3f6fa);border:1px solid var(--line);border-radius:20px;padding:4px 12px 4px 6px;margin:3px">${avatarMini(r.employees.full_name, photoOf(r), 26)}<b style="font-size:.85rem">${esc(r.employees.full_name)}</b></span>`).join('');
@@ -894,9 +920,11 @@ async function onLeaveNow(detailed){
   }
   const bal = {};
   const ids = [...new Set(rows.map(r=>r.employee_id))];
+  let pl = {byId:{}, byName:{}};
   try{
-    const {data: bs} = await sb.from('leave_balances').select('employee_id,leave_type_id,balance').in('employee_id', ids);
-    (bs||[]).forEach(b=>{ bal[b.employee_id+'|'+b.leave_type_id] = Number(b.balance); });
+    const [plR, bsR] = await Promise.all([photoLookup(rows), sb.from('leave_balances').select('employee_id,leave_type_id,balance').in('employee_id', ids)]);
+    pl = plR || pl;
+    (bsR.data||[]).forEach(b=>{ bal[b.employee_id+'|'+b.leave_type_id] = Number(b.balance); });
   }catch(e){}
   const mgrOf = r => {
     const e = r.employees;
@@ -923,7 +951,7 @@ async function refreshOnLeave(){
   try{ box.innerHTML = await onLeaveNow(box.dataset.detailed==='1'); }catch(e){}
 }
 if(!window._onLeaveTimer){
-  window._onLeaveTimer = setInterval(refreshOnLeave, 60000);
+  window._onLeaveTimer = setInterval(()=>{ if(!document.hidden) refreshOnLeave(); }, 180000);
   document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) refreshOnLeave(); });
   window.addEventListener('focus', refreshOnLeave);
 }
@@ -932,10 +960,7 @@ async function renderEmployee(){
   app.innerHTML = topbar(t('emp_dash')) + `<div id="body">...</div>`;
   subscribeOwnRequestUpdates();
   const body = document.getElementById('body');
-  const pc = await profileCard();
-  const panel = await leaveRequestPanel();
-  const sp = await substitutePanel();
-  const onl = await onLeaveBox(false);
+  const [pc, panel, sp, onl] = await Promise.all([profileCard(), leaveRequestPanel(), substitutePanel(), onLeaveBox(false)]);
   body.innerHTML = pc + onl + sp + panel;
 }
 
@@ -1096,22 +1121,23 @@ async function renderManager(){
   subscribeRequestNotifications();
   subscribeOwnRequestUpdates();
   const body = document.getElementById('body');
+  const panelsP = Promise.all([profileCard(), leaveRequestPanel(), substitutePanel(), onLeaveBox(true)]);   // تعمل بالتوازي مع جلب الطلبات
   const {data: reqs} = await sb.from('leave_requests')
-    .select('*, employees!leave_requests_employee_id_fkey(full_name, manager_id, manager_name), leave_types(name_ar,unlimited)')
+    .select(REQ_COLS + ', employees!leave_requests_employee_id_fkey(full_name, manager_id, manager_name), leave_types(name_ar,unlimited)')
     .eq('status','pending_manager').order('requested_at',{ascending:true});
   const mine = (reqs||[]).filter(r => r.employees && (
     r.employees.manager_id === session.id ||
     (r.employees.manager_name && r.employees.manager_name.trim() === (session.name||'').trim())
   ));
 
-  const plM = await photoLookup(mine);
-  // أرصدة أصحاب الطلبات (ليتأكد المدير من كفاية الرصيد قبل الموافقة)
+  // أرصدة أصحاب الطلبات (ليتأكد المدير من كفاية الرصيد قبل الموافقة)، تُجلب مع الصور بالتوازي
   const balMap = {};
   const mIds = [...new Set(mine.map(r=>r.employee_id))];
-  if(mIds.length){
-    const {data: mb} = await sb.from('leave_balances').select('employee_id,leave_type_id,balance').in('employee_id', mIds);
-    (mb||[]).forEach(b=>{ balMap[b.employee_id+'|'+b.leave_type_id] = Number(b.balance); });
-  }
+  const [plM, mbR] = await Promise.all([
+    photoLookup(mine),
+    mIds.length ? sb.from('leave_balances').select('employee_id,leave_type_id,balance').in('employee_id', mIds) : Promise.resolve({data:[]})
+  ]);
+  (mbR.data||[]).forEach(b=>{ balMap[b.employee_id+'|'+b.leave_type_id] = Number(b.balance); });
   const balCells = r=>{
     if(r.leave_types && r.leave_types.unlimited) return `<td>∞</td><td>—</td>`;
     const cur = balMap[r.employee_id+'|'+r.leave_type_id];
@@ -1136,10 +1162,7 @@ async function renderManager(){
     </tr>`).join('') || `<tr><td colspan="7">${lang==='en'?'No requests awaiting approval':'لا توجد طلبات بانتظار الموافقة'}</td></tr>`;
   rows = rows.replace('colspan="7"','colspan="9"');
 
-  const pc = await profileCard();
-  const ownPanel = await leaveRequestPanel();
-  const sp = await substitutePanel();
-  const onl = await onLeaveBox(true);
+  const [pc, ownPanel, sp, onl] = await panelsP;
   body.innerHTML = pc + onl + sp + ownPanel + `<div class="card"><h2 style="font-size:1rem">${lang==='en'?'Requests awaiting your approval':'طلبات بانتظار موافقتك'}</h2>
     <table><tr><th>${lang==='en'?'Employee':'الموظف'}</th><th>${t('type_col')}</th><th>${lang==='en'?'Period':'الفترة'}</th><th>${t('days_col')}</th><th>${lang==='en'?'Current balance':'الرصيد الحالي'}</th><th>${lang==='en'?'After approval':'بعد الموافقة'}</th><th>${lang==='en'?'Attachment':'المرفق'}</th><th>${lang==='en'?'Comment':'تعليق'}</th><th></th></tr>${rows}</table></div>`;
 }
@@ -1147,7 +1170,7 @@ async function renderManager(){
 async function decide(reqId, decision){
   const noteEl = document.getElementById('note_'+reqId);
   const note = noteEl ? noteEl.value.trim() : '';
-  const {data: req} = await sb.from('leave_requests').select('*').eq('id',reqId).single();
+  const {data: req} = await sb.from('leave_requests').select(REQ_COLS).eq('id',reqId).single();
   if(!req){ alert(lang==='en' ? 'This request is no longer available (the employee may have withdrawn it).' : 'هذا الطلب لم يعد موجوداً (ربما تراجع عنه الموظف).'); return (session.role==='manager'?renderManager():renderHR()); }
   // قرار واحد فقط: لا يُنفَّذ إلا إن كان الطلب ما زال بانتظار القرار (يمنع الخصم المضاعف عند الضغط مرتين أو من شخصين)
   const {data: upd} = await sb.from('leave_requests').update({status:decision, decided_at:new Date().toISOString(), hr_notified: decision==='approved', manager_note: note || null}).eq('id',reqId).in('status',['pending_manager','pending_hr']).select('id');
@@ -1193,7 +1216,7 @@ async function renderHR(){
   if(tab==='settings') return hrSettings();
   if(tab==='notices') return hrNotices();
 }
-async function hrMe(){ const pc = await profileCard(); const onl = await onLeaveBox(true); const sp = await substitutePanel(); const panel = await leaveRequestPanel(); document.getElementById('body').innerHTML = pc + onl + sp + panel; }
+async function hrMe(){ const [pc, onl, sp, panel] = await Promise.all([profileCard(), onLeaveBox(true), substitutePanel(), leaveRequestPanel()]); document.getElementById('body').innerHTML = pc + onl + sp + panel; }
 function startEdit(id){ editingEmpId = id; tab='edit'; renderHR(); }
 function hrTab(tb){ tab=tb; renderHR(); }
 
@@ -1558,7 +1581,7 @@ async function runReport(){
   const to = monthVal + '-' + String(toD).padStart(2,'0');
 
   const {data: reqs} = await sb.from('leave_requests')
-    .select('*, employees!leave_requests_employee_id_fkey(full_name, job_title), leave_types(name_ar,name_en,id)')
+    .select(REQ_COLS + ', employees!leave_requests_employee_id_fkey(full_name, job_title), leave_types(name_ar,name_en,id)')
     .gte('requested_at', from + 'T00:00:00')
     .lte('requested_at', to + 'T23:59:59')
     .order('requested_at',{ascending:true});
@@ -1651,10 +1674,10 @@ async function saveSettings(){
 async function hrNotify(){
   const body = document.getElementById('body');
   const {data: pending} = await sb.from('leave_requests')
-    .select('*, employees!leave_requests_employee_id_fkey(full_name, manager_id, manager_name), leave_types(name_ar,name_en)')
+    .select(REQ_COLS + ', employees!leave_requests_employee_id_fkey(full_name, manager_id, manager_name), leave_types(name_ar,name_en)')
     .eq('status','pending_hr').order('requested_at',{ascending:true}).limit(50);
   const {data: approved} = await sb.from('leave_requests')
-    .select('*, employees!leave_requests_employee_id_fkey(full_name, manager_id, manager_name), leave_types(name_ar,name_en)')
+    .select(REQ_COLS + ', employees!leave_requests_employee_id_fkey(full_name, manager_id, manager_name), leave_types(name_ar,name_en)')
     .eq('status','approved').eq('hr_notified', true).order('decided_at',{ascending:false}).limit(30);
   const tn = x => x ? (lang==='en' ? (x.name_en || x.name_ar) : x.name_ar) : '-';
   const plH = await photoLookup([...(pending||[]), ...(approved||[])]);
@@ -1678,7 +1701,7 @@ async function hrNotify(){
 
 async function printLeaveCertificate(reqId){
   const {data: r} = await sb.from('leave_requests')
-    .select('*, employees!leave_requests_employee_id_fkey(full_name, job_title, department, hire_date, manager_name), leave_types(name_ar,name_en)')
+    .select(REQ_COLS + ', employees!leave_requests_employee_id_fkey(full_name, job_title, department, hire_date, manager_name), leave_types(name_ar,name_en)')
     .eq('id', reqId).single();
   if(!r) return;
   const tn = x => x ? (lang==='en' ? (x.name_en || x.name_ar) : x.name_ar) : '-';
@@ -1796,8 +1819,8 @@ async function hrEditForm(){
     <div id="e_msg" class="msg"></div>
   </div>
   <div class="card" id="e_docs"><h2 style="font-size:1rem">📎 ${lang==='en'?'Attachments record':'سجل المرفقات والمستندات'}</h2><div style="opacity:.6;font-size:.85rem">...</div></div>`;
-  const {data: dreqs} = await sb.from('leave_requests').select('id, start_date, end_date, status, attachment_data, attachment_name, leave_types(name_ar,name_en)')
-    .eq('employee_id', editingEmpId).not('attachment_data','is',null).order('requested_at',{ascending:false});
+  const {data: dreqs} = await sb.from('leave_requests').select('id, start_date, end_date, status, attachment_name, leave_types(name_ar,name_en)')
+    .eq('employee_id', editingEmpId).not('attachment_name','is',null).order('requested_at',{ascending:false});
   const drows = (dreqs||[]).map(r=>`<tr><td>${tn(r.leave_types)}</td><td>${r.start_date} → ${r.end_date}</td><td>${badge(r.status)}</td><td>${esc(r.attachment_name||'')}</td><td>${attLink(r)}</td></tr>`).join('')
     || `<tr><td colspan="5">${lang==='en'?'No attachments for this employee':'لا توجد مرفقات لهذا الموظف'}</td></tr>`;
   const de = document.getElementById('e_docs');
