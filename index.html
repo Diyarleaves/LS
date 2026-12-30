@@ -1034,10 +1034,16 @@ async function submitRequest(){
     noteHtml += `<div style="margin-top:10px" class="msg ok">${lang==='en'
       ? 'Your request was recorded and sent to HR/System Admin because no higher manager is assigned to you.'
       : 'تم تسجيل طلبك وإحالته إلى HR/مسؤول النظام لعدم وجود مدير أعلى مرتبط بك.'}</div>`;
-  } else if(myEmp && myEmp.manager_email){
-    const subjectRaw = 'طلب إجازة - ' + myEmp.full_name;
+  }
+  // إشعار المدير: يظهر أيضاً عند اختيار بديل (الطلب عند البديل أولاً)، إن كان للموظف مدير يستقبل الطلب بعد البديل
+  const waitingSub = requestStatus === 'pending_substitute';
+  const notifyManager = requestStatus === 'pending_manager' || (waitingSub && nextAfterSub === 'pending_manager');
+  if(notifyManager && myEmp && myEmp.manager_email){
+    const subjectRaw = 'طلب إجازة - ' + myEmp.full_name + (waitingSub ? ' (بانتظار موافقة البديل)' : '');
     const bodyRaw =
-      'طلب إجازة جديد بانتظار موافقتكم\n\n' +
+      (waitingSub
+        ? ('إشعار بطلب إجازة\n\nقدّم الموظف طلب إجازة، وهو الآن بانتظار موافقة الموظف البديل (' + substituteName + ') أولاً. وبعد موافقته سيصلكم الطلب عبر النظام للموافقة عليه.\n\n')
+        : 'طلب إجازة جديد بانتظار موافقتكم\n\n') +
       'الموظف: ' + myEmp.full_name + '\n' +
       'المدير: ' + (myEmp.manager_name||'') + '\n' +
       'نوع الإجازة: ' + typeName + '\n' +
@@ -1045,7 +1051,7 @@ async function submitRequest(){
       'عدد الأيام: ' + days + '\n' +
       (substituteName ? ('الموظف البديل: ' + substituteName + '\n') : '') +
       (reason ? ('السبب: ' + reason + '\n') : '') +
-      '\nالرجاء مراجعة الطلب والموافقة عليه من داخل النظام.';
+      (waitingSub ? '\nللعلم: سيصلكم الطلب للموافقة داخل النظام بعد موافقة البديل.' : '\nالرجاء مراجعة الطلب والموافقة عليه من داخل النظام.');
     const to = encodeURIComponent(myEmp.manager_email);
     const subject = encodeURIComponent(subjectRaw);
     const body = encodeURIComponent(bodyRaw);
@@ -1060,20 +1066,23 @@ async function submitRequest(){
         <a class="link-btn" href="${mailtoUrl}" style="display:inline-block">✉️ ${lang==='en'?'Default mail app':'برنامج البريد الافتراضي'}</a>
       </div>
     </div>`;
-  } else {
+  } else if(notifyManager){
     noteHtml += `<div style="margin-top:8px;font-size:.78rem;opacity:.65">${lang==='en'
       ? 'No manager email is set for you — ask HR to add it to get an email-notify button.'
       : 'لا يوجد بريد إلكتروني مسجّل لمديرك — اطلب من HR إضافته حتى يظهر زر إشعار البريد.'}</div>`;
   }
-  if(requestStatus !== 'pending_substitute' && whatsappEnabled()){
+  if(notifyManager && whatsappEnabled()){
     if(myEmp && myEmp.manager_phone){
       const waText = encodeURIComponent(
-        (lang==='en'?'New leave request awaiting your approval\n\n':'طلب إجازة جديد بانتظار موافقتكم\n\n') +
+        (waitingSub
+          ? (lang==='en' ? ('FYI: a leave request was submitted and is awaiting approval of the substitute (' + substituteName + ') first. After he approves, it will reach you through the system.\n\n')
+                         : ('للعلم: تم تقديم طلب إجازة وهو الآن بانتظار موافقة الموظف البديل (' + substituteName + ') أولاً، وبعد موافقته سيصلكم الطلب عبر النظام للموافقة.\n\n'))
+          : (lang==='en'?'New leave request awaiting your approval\n\n':'طلب إجازة جديد بانتظار موافقتكم\n\n')) +
         (lang==='en'?'Employee: ':'الموظف: ') + myEmp.full_name + '\n' +
         (lang==='en'?'Type: ':'نوع الإجازة: ') + typeName + '\n' +
         (lang==='en'?'From: ':'من: ') + start + '  ' + (lang==='en'?'To: ':'إلى: ') + end + '\n' +
         (lang==='en'?'Days: ':'عدد الأيام: ') + days +
-        (substituteName ? ('\n' + (lang==='en'?'Substitute: ':'الموظف البديل: ') + substituteName) : '')
+        (substituteName && !waitingSub ? ('\n' + (lang==='en'?'Substitute: ':'الموظف البديل: ') + substituteName) : '')
       );
       const phoneDigits = myEmp.manager_phone.replace(/[^0-9]/g,'');
       const wa = 'https://wa.me/' + phoneDigits + '?text=' + waText;
